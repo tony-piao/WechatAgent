@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WeChat Desktop Agent</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171b24;
+      --border: #2a3142;
+      --text: #e8ecf4;
+      --muted: #8b95a8;
+      --accent: #4f8cff;
+      --success: #3ecf8e;
+      --error: #ff6b6b;
+      --vision: #c084fc;
+      --tool: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    .layout {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+      display: grid;
+      gap: 20px;
+    }
+    header h1 { font-size: 1.5rem; font-weight: 600; }
+    header p { color: var(--muted); margin-top: 4px; font-size: 0.9rem; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input, textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 10px 12px;
+      font: inherit;
+      margin-bottom: 14px;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font: inherit;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .status-bar {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .status-bar strong { color: var(--text); }
+    .events {
+      max-height: 520px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .event {
+      border-left: 3px solid var(--border);
+      padding: 10px 12px;
+      background: rgba(255,255,255,0.02);
+      border-radius: 0 8px 8px 0;
+      font-size: 0.88rem;
+    }
+    .event[data-type="thinking"] { border-color: var(--muted); }
+    .event[data-type="vision"] { border-color: var(--vision); }
+    .event[data-type="tool_call"],
+    .event[data-type="tool_result"] { border-color: var(--tool); }
+    .event[data-type="message"] { border-color: var(--success); }
+    .event[data-type="status"] { border-color: var(--accent); }
+    .event[data-type="error"] { border-color: var(--error); }
+    .event-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .event-body { white-space: pre-wrap; word-break: break-word; }
+    .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <header>
+      <h1>WeChat Desktop Agent</h1>
+      <p>LangChain + Kimi Vision · 通过 SSE 实时查看 Agent 执行过程</p>
+    </header>
+
+    <section class="panel">
+      <label for="message">任务描述</label>
+      <textarea id="message" placeholder="例如：给张三发送消息：你好，请查收附件"></textarea>
+
+      <label for="contact">联系人（可选）</label>
+      <input id="contact" type="text" placeholder="张三" />
+
+      <label for="filePaths">文件路径（可选，多个用换行分隔）</label>
+      <textarea id="filePaths" placeholder="D:\files\report.pdf" style="min-height:56px"></textarea>
+
+      <div class="actions">
+        <button id="submitBtn">启动任务</button>
+        <button id="clearBtn" class="secondary" type="button">清空事件</button>
+        <span id="hint" style="color:var(--muted);font-size:0.85rem"></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="status-bar" style="margin-bottom:14px">
+        <span>Run ID: <strong id="runId">-</strong></span>
+        <span>状态: <strong id="runStatus">idle</strong></span>
+        <span>事件数: <strong id="eventCount">0</strong></span>
+      </div>
+      <div id="events" class="events">
+        <div class="empty">提交任务后，事件将在此实时显示</div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let eventSource = null;
+    let count = 0;
+
+    function setStatus(text) { $("runStatus").textContent = text; }
+    function setHint(text) { $("hint").textContent = text; }
+
+    function renderEvent(evt) {
+      const box = $("events");
+      if (box.querySelector(".empty")) box.innerHTML = "";
+
+      const el = document.createElement("article");
+      el.className = "event";
+      el.dataset.type = evt.type;
+
+      const time = new Date(evt.timestamp * 1000).toLocaleTimeString();
+      const body = formatEventBody(evt);
+      el.innerHTML = `
+        <div class="event-head"><span>${evt.type}</span><span>${time}</span></div>
+        <div class="event-body">${body}</div>
+      `;
+      box.prepend(el);
+      count += 1;
+      $("eventCount").textContent = String(count);
+    }
+
+    function formatEventBody(evt) {
+      const d = evt.data || {};
+      switch (evt.type) {
+        case "thinking":
+        case "message":
+          return escapeHtml(d.content || "");
+        case "vision":
+          return escapeHtml([
+            d.stage && `阶段: ${d.stage}`,
+            d.target && `目标: ${d.target}`,
+            d.summary && `摘要: ${d.summary}`,
+            d.confidence != null && `置信度: ${d.confidence}`,
+          ].filter(Boolean).join("\n"));
+        case "tool_call":
+          return escapeHtml(`${d.name}\n${JSON.stringify(d.args, null, 2)}`);
+        case "tool_result":
+          return escapeHtml(`${d.name} → ${d.success ? "成功" : "失败"}\n${d.result}`);
+        case "status":
+          return escapeHtml(`${d.phase}${d.detail ? `: ${d.detail}` : ""}`);
+        case "error":
+          return escapeHtml(`${d.message}${d.retryable ? " (可重试)" : ""}`);
+        default:
+          return escapeHtml(JSON.stringify(d, null, 2));
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function closeStream() {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+    }
+
+    async function startRun() {
+      const message = $("message").value.trim();
+      if (!message) {
+        setHint("请填写任务描述");
+        return;
+      }
+
+      const contact = $("contact").value.trim();
+      const fileRaw = $("filePaths").value.trim();
+      const file_paths = fileRaw
+        ? fileRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      $("submitBtn").disabled = true;
+      setHint("正在创建任务…");
+      closeStream();
+
+      try {
+        const resp = await fetch("/api/agent/runs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message, contact: contact || undefined, file_paths }),
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.detail || resp.statusText);
+        }
+        const data = await resp.json();
+        $("runId").textContent = data.run_id;
+        setStatus(data.status);
+        setHint("已连接 SSE…");
+        listenEvents(data.run_id);
+      } catch (err) {
+        setHint("");
+        alert("创建任务失败: " + err.message);
+        $("submitBtn").disabled = false;
+      }
+    }
+
+    function listenEvents(runId) {
+      eventSource = new EventSource(`/api/agent/runs/${runId}/events`);
+
+      eventSource.onmessage = (e) => {
+        try {
+          const evt = JSON.parse(e.data);
+          renderEvent(evt);
+          if (evt.type === "status" && evt.data?.phase === "completed") {
+            setStatus("completed");
+          }
+          if (evt.type === "error" && !evt.data?.retryable) {
+            setStatus("error");
+          }
+        } catch (_) {}
+      };
+
+      eventSource.onerror = async () => {
+        closeStream();
+        try {
+          const resp = await fetch(`/api/agent/runs/${runId}`);
+          if (resp.ok) {
+            const data = await resp.json();
+            setStatus(data.status);
+          }
+        } catch (_) {}
+        setHint("");
+        $("submitBtn").disabled = false;
+      };
+    }
+
+    $("submitBtn").addEventListener("click", startRun);
+    $("clearBtn").addEventListener("click", () => {
+      count = 0;
+      $("eventCount").textContent = "0";
+      $("events").innerHTML = '<div class="empty">提交任务后，事件将在此实时显示</div>';
+    });
+  </script>
+</body>
+</html>

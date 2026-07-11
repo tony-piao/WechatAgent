@@ -9,6 +9,7 @@ from PIL import Image
 
 from wechat_agent.config import Settings
 from wechat_agent.desktop import DesktopAutomation, WindowRect
+from wechat_agent.guard import GuardOptions, seconds_since_last_input, wait_user_idle
 from wechat_agent.validators import (
     assert_contact_match,
     assert_reply_valid,
@@ -32,6 +33,8 @@ def settings(tmp_path: Path) -> Settings:
         VISION_MIN_CONFIDENCE=0.85,
         FORCE_REVERIFY_CONTACT=True,
         WECHAT_WINDOW_TITLE="微信;Weixin",
+        GUARD_ENABLED=False,
+        GUARD_PROMPT_ENABLED=False,
     )
 
 
@@ -45,28 +48,6 @@ def _header_ok(name: str) -> dict:
         "page": "chat",
         "active_contact": name,
         "is_exact_match": True,
-        "confidence": 0.95,
-    }
-
-
-def _search_ok(name: str, x: int = 120, y: int = 200) -> dict:
-    return {
-        "best_match": {
-            "name": name,
-            "type": "contact",
-            "x": x,
-            "y": y,
-            "confidence": 0.95,
-            "matched": True,
-        },
-        "confidence": 0.95,
-    }
-
-
-def _input_ok(x: int = 400, y: int = 550) -> dict:
-    return {
-        "page": "chat",
-        "input_box": {"x": x, "y": y, "width": 300, "height": 40},
         "confidence": 0.95,
     }
 
@@ -112,6 +93,20 @@ class TestConfig:
             WECHAT_EXE_PATH=r"D:\softwares\weixin\Weixin\Weixin.exe",
         )
         assert "weixin.exe" in s.wechat_process_names_list()
+
+    def test_guard_options_from_settings(self, settings: Settings) -> None:
+        opts = GuardOptions.from_settings(settings)
+        assert opts.enabled is False
+        assert opts.prompt_enabled is False
+
+
+class TestGuard:
+    def test_wait_user_idle_skips_when_disabled(self, settings: Settings) -> None:
+        opts = GuardOptions(enabled=False, user_idle_seconds=5.0)
+        wait_user_idle(opts)
+
+    def test_seconds_since_last_input_non_negative(self) -> None:
+        assert seconds_since_last_input() >= 0.0
 
 
 class TestValidators:
@@ -174,6 +169,10 @@ class TestVision:
             result = client.analyze(sample_image, "message_verify")
         assert result["send_success"] is True
 
+    def test_is_available(self, settings: Settings) -> None:
+        client = VisionClient(settings)
+        assert client.is_available is True
+
 
 class TestDesktop:
     def test_window_rect_chat_region(self) -> None:
@@ -203,26 +202,18 @@ class TestWeChatRPA:
 
     def test_find_contact_requires_header_gate(self, settings: Settings) -> None:
         rpa, desktop, vision = self._make_rpa(settings)
-        vision.analyze.side_effect = [
-            {"search_box": {"x": 100, "y": 30}, "confidence": 0.95},
-            _search_ok("张三"),
-            _header_ok("李四"),
-        ]
+        vision.analyze.return_value = _header_ok("李四")
         with pytest.raises(RuntimeError, match="重试后仍失败"):
             rpa.find_contact("张三")
-        desktop.click_in_sidebar.assert_called()
+        desktop.open_contact_by_search.assert_called_with("张三")
 
     def test_find_contact_passes_with_gate(self, settings: Settings) -> None:
         rpa, desktop, vision = self._make_rpa(settings)
-        vision.analyze.side_effect = [
-            {"search_box": {"x": 100, "y": 30}, "confidence": 0.95},
-            _search_ok("张三"),
-            _header_ok("张三"),
-        ]
+        vision.analyze.return_value = _header_ok("张三")
         result = rpa.find_contact("张三")
         assert "门禁校验" in result
-        desktop.clear_search_field.assert_called()
-        desktop.paste_text.assert_called_with("张三")
+        desktop.open_contact_by_search.assert_called_with("张三")
+        vision.analyze.assert_called_once()
 
     def test_search_rejects_folder_type(self) -> None:
         with pytest.raises(ValueError, match="不允许的类型"):
@@ -242,17 +233,16 @@ class TestWeChatRPA:
             )
 
     def test_send_text_rejects_wrong_contact(self, settings: Settings) -> None:
-        rpa, _, vision = self._make_rpa(settings)
+        rpa, desktop, vision = self._make_rpa(settings)
         vision.analyze.side_effect = [
             _header_ok("李四"),
-            _search_ok("张三"),
             _header_ok("张三"),
             _baseline_ok("张三"),
-            _input_ok(),
             _send_ok("李四", "你好"),
         ]
         with pytest.raises(RuntimeError, match="重试后仍失败"):
             rpa.send_text("张三", "你好")
+        desktop.send_via_clipboard.assert_called_with("你好")
 
     def test_send_text_success_with_gates(self, settings: Settings) -> None:
         rpa, desktop, vision = self._make_rpa(settings)
@@ -260,12 +250,11 @@ class TestWeChatRPA:
         vision.analyze.side_effect = [
             _header_ok("张三"),
             _baseline_ok("张三"),
-            _input_ok(),
             _send_ok("张三", "你好"),
         ]
         result = rpa.send_text("张三", "你好")
         assert "双重校验" in result
-        desktop.paste_text.assert_called_with("你好")
+        desktop.send_via_clipboard.assert_called_with("你好")
 
     def test_check_reply_timeout_raises(self, settings: Settings) -> None:
         rpa, _, vision = self._make_rpa(settings)
@@ -282,6 +271,7 @@ class TestWeChatRPA:
         rpa, _, vision = self._make_rpa(settings)
         rpa._current_contact = "张三"
         rpa._reply_baseline = {"latest_messages": [], "contact": "张三"}
+        rpa._last_sent_message = "请回复收到"
         vision.analyze.side_effect = [
             _header_ok("张三"),
             {

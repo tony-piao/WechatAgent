@@ -12,6 +12,7 @@ import pyautogui
 from PIL import Image
 
 from wechat_agent.config import Settings, get_settings
+from wechat_agent.guard import GuardOptions, wait_user_idle
 
 if TYPE_CHECKING:
     from wechat_agent.events import EventEmitter
@@ -75,6 +76,10 @@ class DesktopAutomation:
         self.settings = settings or get_settings()
         self._window_rect: WindowRect | None = None
         self._hwnd: int | None = None
+        self._guard = GuardOptions.from_settings(self.settings)
+
+    def _wait_idle(self) -> None:
+        wait_user_idle(self._guard)
 
     @property
     def window_rect(self) -> WindowRect | None:
@@ -145,6 +150,27 @@ class DesktopAutomation:
 
         win32gui.EnumWindows(callback, None)
         return found
+
+    def _bring_window_to_front(self, hwnd: int, timeout: float = 2.0) -> bool:
+        try:
+            import win32con
+            import win32gui
+        except ImportError:
+            return False
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+                self.wait_ui_stable(0.2)
+                return True
+            except Exception:
+                pass
+            time.sleep(0.3)
+        return False
 
     def _restore_hidden_wechat(self) -> bool:
         """微信主窗口被 Esc/关闭按钮隐藏到托盘后，尝试重新显示。"""
@@ -231,10 +257,17 @@ class DesktopAutomation:
         if rect is None and self.settings.wechat_exe_path:
             logger.info("微信窗口不存在，尝试通过 %s 拉起", self.settings.wechat_exe_path)
             subprocess.Popen([self.settings.wechat_exe_path], shell=False)
-            time.sleep(2.5)
-            rect = self.find_wechat_window()
+            deadline = time.time() + self.settings.wechat_startup_wait
+            while time.time() < deadline:
+                time.sleep(0.5)
+                rect = self.find_wechat_window()
+                if rect is not None:
+                    break
         if rect is None:
             raise RuntimeError("无法找到微信窗口，请确保微信已打开且未被完全遮挡")
+
+        if self._hwnd is not None and self._bring_window_to_front(self._hwnd):
+            return rect
 
         try:
             import win32con
@@ -313,10 +346,12 @@ class DesktopAutomation:
         self.wait_ui_stable()
 
     def hotkey(self, *keys: str) -> None:
+        self._wait_idle()
         pyautogui.hotkey(*keys)
         time.sleep(self.settings.action_delay)
 
     def press(self, key: str) -> None:
+        self._wait_idle()
         pyautogui.press(key)
         time.sleep(self.settings.action_delay)
 
@@ -350,8 +385,24 @@ class DesktopAutomation:
             raise RuntimeError("Windows 剪贴板操作需要 pywin32") from exc
 
     def paste_text(self, text: str) -> None:
+        self._wait_idle()
         self.set_clipboard_text(text)
         self.hotkey("ctrl", "v")
+
+    def open_contact_by_search(self, contact_name: str) -> None:
+        """Ctrl+F 搜索联系人并 Enter 打开聊天。"""
+        self.focus_wechat()
+        self.hotkey("ctrl", "f")
+        time.sleep(0.5)
+        self.paste_text(contact_name)
+        time.sleep(1.0)
+        self.press("enter")
+        time.sleep(0.8)
+
+    def send_via_clipboard(self, message: str) -> None:
+        """粘贴消息并 Enter 发送。"""
+        self.paste_text(message)
+        self.press("enter")
 
     def copy_files_to_clipboard(self, file_paths: list[str]) -> None:
         import struct
@@ -373,27 +424,9 @@ class DesktopAutomation:
             win32clipboard.CloseClipboard()
 
     def paste_files(self, file_paths: list[str]) -> None:
+        self._wait_idle()
         self.copy_files_to_clipboard(file_paths)
         self.hotkey("ctrl", "v")
-
-    def click_global_search_fallback(self, split_ratio: float = 0.3) -> WindowRect:
-        """Weixin 4.x：点击左侧顶部的全局搜索框（不用 Ctrl+F）。"""
-        rect = self.focus_wechat()
-        sidebar = rect.sidebar_region(split_ratio)
-        x = sidebar.width // 2
-        y = min(max(int(sidebar.height * 0.045), 18), 60)
-        self.click(x, y, region=sidebar)
-        return sidebar
-
-    def click_in_sidebar(self, x: int, y: int, split_ratio: float = 0.3) -> None:
-        rect = self._window_rect or self.focus_wechat()
-        sidebar = rect.sidebar_region(split_ratio)
-        self.click(x, y, region=sidebar)
-
-    def focus_chat_input_fallback(self) -> None:
-        rect = self._window_rect or self.focus_wechat()
-        chat = rect.chat_region()
-        self.click(chat.width // 2, int(chat.height * 0.92), region=chat)
 
     def emit_status(self, emitter: EventEmitter | None, phase: str, detail: str = "") -> None:
         if emitter is not None:

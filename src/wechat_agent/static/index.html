@@ -115,6 +115,38 @@
     }
     .event-body { white-space: pre-wrap; word-break: break-word; }
     .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+    .panel.demo {
+      border-left: 3px solid var(--accent);
+    }
+    .demo-title {
+      font-size: 1rem;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .demo-desc {
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin-bottom: 16px;
+    }
+    .demo-note {
+      color: var(--muted);
+      font-size: 0.82rem;
+      margin-bottom: 14px;
+      padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.03);
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .demo-row {
+      display: grid;
+      grid-template-columns: 1fr 140px;
+      gap: 12px;
+    }
+    @media (max-width: 560px) {
+      .demo-row { grid-template-columns: 1fr; }
+    }
+    .demo-row label { margin-bottom: 0; }
+    .demo-row input { margin-bottom: 0; }
   </style>
 </head>
 <body>
@@ -141,6 +173,28 @@
       </div>
     </section>
 
+    <section class="panel demo">
+      <h2 class="demo-title">Demo · 检查联系人回复</h2>
+      <p class="demo-desc">填写联系人后一键启动，Agent 将打开聊天窗口并检测对方是否有新回复（需微信窗口可见）。</p>
+      <p class="demo-note">将以当前聊天内容为基线，仅检测启动后对方发送的新消息；若需「发消息后等回复」，请使用上方通用任务表单。</p>
+
+      <div class="demo-row" style="margin-bottom:14px">
+        <div>
+          <label for="replyContact">联系人</label>
+          <input id="replyContact" type="text" placeholder="张三" />
+        </div>
+        <div>
+          <label for="replyTimeout">超时（秒）</label>
+          <input id="replyTimeout" type="number" min="1" value="60" />
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="checkReplyBtn">检查回复</button>
+        <span id="replyHint" style="color:var(--muted);font-size:0.85rem"></span>
+      </div>
+    </section>
+
     <section class="panel">
       <div class="status-bar" style="margin-bottom:14px">
         <span>Run ID: <strong id="runId">-</strong></span>
@@ -160,6 +214,17 @@
 
     function setStatus(text) { $("runStatus").textContent = text; }
     function setHint(text) { $("hint").textContent = text; }
+    function setReplyHint(text) { $("replyHint").textContent = text; }
+
+    function setRunning(running) {
+      $("submitBtn").disabled = running;
+      $("checkReplyBtn").disabled = running;
+    }
+
+    function parseTimeout(raw) {
+      const value = Number(raw);
+      return Number.isFinite(value) && value > 0 ? value : 60;
+    }
 
     function renderEvent(evt) {
       const box = $("events");
@@ -220,6 +285,33 @@
       }
     }
 
+    async function createAndListen(payload, onStart, onDone) {
+      setRunning(true);
+      onStart("正在创建任务…");
+      closeStream();
+
+      try {
+        const resp = await fetch("/api/agent/runs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.detail || resp.statusText);
+        }
+        const data = await resp.json();
+        $("runId").textContent = data.run_id;
+        setStatus(data.status);
+        onStart("已连接 SSE…");
+        listenEvents(data.run_id, onDone);
+      } catch (err) {
+        onDone("");
+        alert("创建任务失败: " + err.message);
+        setRunning(false);
+      }
+    }
+
     async function startRun() {
       const message = $("message").value.trim();
       if (!message) {
@@ -233,33 +325,34 @@
         ? fileRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
         : undefined;
 
-      $("submitBtn").disabled = true;
-      setHint("正在创建任务…");
-      closeStream();
-
-      try {
-        const resp = await fetch("/api/agent/runs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message, contact: contact || undefined, file_paths }),
-        });
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({}));
-          throw new Error(err.detail || resp.statusText);
-        }
-        const data = await resp.json();
-        $("runId").textContent = data.run_id;
-        setStatus(data.status);
-        setHint("已连接 SSE…");
-        listenEvents(data.run_id);
-      } catch (err) {
-        setHint("");
-        alert("创建任务失败: " + err.message);
-        $("submitBtn").disabled = false;
-      }
+      await createAndListen(
+        { message, contact: contact || undefined, file_paths },
+        setHint,
+        setHint,
+      );
     }
 
-    function listenEvents(runId) {
+    async function startCheckReply() {
+      const contact = $("replyContact").value.trim();
+      if (!contact) {
+        setReplyHint("请填写联系人");
+        return;
+      }
+
+      const timeout = parseTimeout($("replyTimeout").value);
+      $("replyTimeout").value = String(timeout);
+      const message =
+        `打开微信，打开与 ${contact} 的聊天窗口，检查对方是否有新回复，` +
+        `最多等待 ${timeout} 秒，如有回复请告诉我内容，若无回复说明超时原因`;
+
+      await createAndListen(
+        { message, contact },
+        setReplyHint,
+        setReplyHint,
+      );
+    }
+
+    function listenEvents(runId, onDone = () => {}) {
       eventSource = new EventSource(`/api/agent/runs/${runId}/events`);
 
       eventSource.onmessage = (e) => {
@@ -284,12 +377,13 @@
             setStatus(data.status);
           }
         } catch (_) {}
-        setHint("");
-        $("submitBtn").disabled = false;
+        onDone("");
+        setRunning(false);
       };
     }
 
     $("submitBtn").addEventListener("click", startRun);
+    $("checkReplyBtn").addEventListener("click", startCheckReply);
     $("clearBtn").addEventListener("click", () => {
       count = 0;
       $("eventCount").textContent = "0";

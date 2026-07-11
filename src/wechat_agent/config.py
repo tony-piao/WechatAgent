@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     vision_min_confidence: float = Field(default=0.85, alias="VISION_MIN_CONFIDENCE")
     force_reverify_contact: bool = Field(default=True, alias="FORCE_REVERIFY_CONTACT")
 
+    search_mode: Literal["hotkey"] = Field(default="hotkey", alias="SEARCH_MODE")
+    guard_enabled: bool = Field(default=True, alias="GUARD_ENABLED")
+    user_idle_seconds: float = Field(default=0.0, alias="USER_IDLE_SECONDS")
+    user_idle_timeout: float = Field(default=30.0, alias="USER_IDLE_TIMEOUT")
+    step_retries: int = Field(default=2, alias="STEP_RETRIES")
+    guard_prompt_enabled: bool = Field(default=True, alias="GUARD_PROMPT_ENABLED")
+    guard_prompt_timeout: float = Field(default=10.0, alias="GUARD_PROMPT_TIMEOUT")
+    wechat_startup_wait: float = Field(default=20.0, alias="WECHAT_STARTUP_WAIT")
+
     screenshot_format: Literal["png", "jpeg"] = "png"
     wechat_window_title: str = Field(default="微信;Weixin", alias="WECHAT_WINDOW_TITLE")
     wechat_process_names: str = Field(default="Weixin.exe;WeChat.exe", alias="WECHAT_PROCESS_NAMES")
